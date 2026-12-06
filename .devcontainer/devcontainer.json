@@ -6,7 +6,7 @@
     "codespaces": {
       "openFiles": [
         "README.md",
-        "streamlit_app.py"
+        "apps/web/src/App.tsx"
       ]
     },
     "vscode": {
@@ -17,17 +17,28 @@
       ]
     }
   },
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    }
+  },
   "updateContentCommand": "[ -f packages.txt ] && sudo apt update && sudo apt upgrade -y && sudo xargs apt install -y <packages.txt; [ -f requirements.txt ] && pip3 install --user -r requirements.txt; pip3 install --user streamlit; echo '✅ Packages installed and Requirements met'",
+  "postCreateCommand": "npm --prefix apps/web ci",
   "postAttachCommand": {
-    "server": "streamlit run streamlit_app.py --server.enableCORS false --server.enableXsrfProtection false"
+    "server": "npm --prefix apps/web run dev -- --host 0.0.0.0"
   },
   "portsAttributes": {
     "8501": {
-      "label": "Application",
+      "label": "Streamlit",
+      "onAutoForward": "notify"
+    },
+    "5173": {
+      "label": "Haru Savings",
       "onAutoForward": "openPreview"
     }
   },
   "forwardPorts": [
+    5173,
     8501
   ]
 }
