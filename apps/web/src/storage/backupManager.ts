@@ -16,9 +16,9 @@ import {
   CURRENT_APP_VERSION,
   getOrCreateDeviceBackupKey,
   normalizeBackupFileName,
-  readBackupSnapshot,
+  BACKUP_DATA_STORES,
 } from './backupArchive'
-import type { SavingsRepository } from './repository'
+import { RevisionConflictError, type SavingsRepository } from './repository'
 
 const SETTINGS_ID = 'app-settings'
 const AUTOMATIC_BACKUP_HOUR_KST = 3
@@ -41,8 +41,15 @@ export async function createManualBackup(
   now: string,
 ): Promise<BackupArtifact> {
   try {
-    return await createManualBackupInternal(repository, options, now)
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await createManualBackupInternal(repository, options, now)
+      } catch (error) {
+        if (!(error instanceof RevisionConflictError) || attempt === 2) throw error
+      }
+    }
   } catch (error) {
+    if (error instanceof RevisionConflictError) throw error
     const operation: BackupOperationRecord = {
       id: createUuid(),
       kind: 'manual-backup',
@@ -77,7 +84,8 @@ async function createManualBackupInternal(
   options: ManualBackupOptions,
   now: string,
 ): Promise<BackupArtifact> {
-  const settings = normalizeSettings(await repository.get('settings', SETTINGS_ID))
+  const { records: snapshot, revision } = await repository.readSnapshot(BACKUP_DATA_STORES)
+  const settings = normalizeSettings(snapshot.settings.find(({ id }) => id === SETTINGS_ID))
   const previousPreferences = backupPreferencesWithDefaults(settings.backupPreferences)
   const compressed = options.compressed
   const encrypted = options.password !== undefined
@@ -85,7 +93,6 @@ async function createManualBackupInternal(
     throw new Error('암호화 비밀번호는 8자 이상이어야 합니다.')
   }
   const fileName = normalizeBackupFileName(options.fileName, compressed, encrypted)
-  const snapshot = await readBackupSnapshot(repository)
   const nextPreferences: BackupPreferences = {
     ...previousPreferences,
     lastManualBackupAt: now,
@@ -128,11 +135,11 @@ async function createManualBackupInternal(
     sizeBytes: artifact.sizeBytes,
     processedCounts: artifact.includedCounts,
   }
-  await repository.commit([
+  await repository.commitIfRevision([
     { type: 'put', store: 'backupArtifacts', value: artifact },
     { type: 'put', store: 'settings', value: { ...settings, backupPreferences: nextPreferences } },
     { type: 'put', store: 'backupOperations', value: operation },
-  ])
+  ], revision)
   return artifact
 }
 
@@ -140,7 +147,21 @@ export async function runAutomaticBackupIfDue(
   repository: SavingsRepository,
   now: string,
 ): Promise<AutomaticBackupResult> {
-  const settings = normalizeSettings(await repository.get('settings', SETTINGS_ID))
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await runAutomaticBackupAttempt(repository, now)
+    } catch (error) {
+      if (!(error instanceof RevisionConflictError) || attempt === 2) throw error
+    }
+  }
+}
+
+async function runAutomaticBackupAttempt(
+  repository: SavingsRepository,
+  now: string,
+): Promise<AutomaticBackupResult> {
+  const { records, revision } = await repository.readSnapshot([...BACKUP_DATA_STORES, 'backupArtifacts'])
+  const settings = normalizeSettings(records.settings.find(({ id }) => id === SETTINGS_ID))
   const preferences = backupPreferencesWithDefaults(settings.backupPreferences)
   if (!preferences.automaticEnabled) return { created: false }
   const nowDate = new Date(now)
@@ -178,8 +199,8 @@ export async function runAutomaticBackupIfDue(
   }
 
   try {
-    const snapshot = await readBackupSnapshot(repository)
     const key = await getOrCreateDeviceBackupKey(repository, now)
+    const { backupArtifacts: _backupArtifacts, ...snapshot } = records
     const content = await createBackupContent(snapshot, {
       compressed: true,
       encryption: { kind: 'device', key },
@@ -222,10 +243,11 @@ export async function runAutomaticBackupIfDue(
       { type: 'put', store: 'settings', value: updatedSettings },
       { type: 'put', store: 'backupOperations', value: operation },
     ]
-    operations.push(...await automaticRetentionOperations(repository, artifact, preferences, nowDate))
-    await repository.commit(operations)
+    operations.push(...automaticRetentionOperations(records.backupArtifacts, artifact, preferences, nowDate))
+    await repository.commitIfRevision(operations, revision)
     return { created: true, scheduledDate: latestDueDate, artifact }
   } catch (error) {
+    if (error instanceof RevisionConflictError) throw error
     const nextFailureCount = failureCount + 1
     const failedOperation: BackupOperationRecord = {
       id: createUuid(),
@@ -251,12 +273,13 @@ export async function runAutomaticBackupIfDue(
       },
     }
     try {
-      await repository.commit([
+      await repository.commitIfRevision([
         { type: 'put', store: 'settings', value: updatedSettings },
         { type: 'put', store: 'backupOperations', value: failedOperation },
         { type: 'put', store: 'errorLogs', value: errorRecord },
-      ])
+      ], revision)
     } catch (recordingError) {
+      if (recordingError instanceof RevisionConflictError) throw recordingError
       throw new Error(
         `자동 백업 실패: ${errorMessage(error)}. 실패 이력도 저장하지 못했습니다: ${errorMessage(recordingError)}`,
       )
@@ -271,18 +294,26 @@ export async function deleteBackupArtifacts(
   repository: SavingsRepository,
   ids: readonly string[],
 ): Promise<void> {
-  const all = await repository.list('backupArtifacts')
-  const selected = all.filter((artifact) => ids.includes(artifact.id))
-  if (selected.some((artifact) => artifact.kind === 'rollback')) {
-    throw new Error('복원 취소에 필요한 임시 백업은 직접 삭제할 수 없습니다.')
+  for (let attempt = 0; ; attempt++) {
+    const { records, revision } = await repository.readSnapshot(['backupArtifacts'])
+    const selected = records.backupArtifacts.filter((artifact) => ids.includes(artifact.id))
+    if (selected.some((artifact) => artifact.kind === 'rollback')) {
+      throw new Error('복원 취소에 필요한 임시 백업은 직접 삭제할 수 없습니다.')
+    }
+    try {
+      if (selected.length) await repository.commitIfRevision(
+        selected.map(({ id }) => ({
+          type: 'delete' as const,
+          store: 'backupArtifacts' as const,
+          id,
+        })),
+        revision,
+      )
+      return
+    } catch (error) {
+      if (!(error instanceof RevisionConflictError) || attempt === 2) throw error
+    }
   }
-  await repository.commit(
-    selected.map(({ id }) => ({
-      type: 'delete' as const,
-      store: 'backupArtifacts' as const,
-      id,
-    })),
-  )
 }
 
 export async function browserStorageEstimate(): Promise<{
@@ -297,13 +328,13 @@ export async function browserStorageEstimate(): Promise<{
   }
 }
 
-async function automaticRetentionOperations(
-  repository: SavingsRepository,
+function automaticRetentionOperations(
+  artifacts: BackupArtifact[],
   added: BackupArtifact,
   preferences: BackupPreferences,
   now: Date,
-): Promise<StorageOperation[]> {
-  const automatic = (await repository.list('backupArtifacts'))
+): StorageOperation[] {
+  const automatic = artifacts
     .filter((artifact) => artifact.kind === 'automatic' && artifact.id !== added.id)
     .concat(added)
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt))

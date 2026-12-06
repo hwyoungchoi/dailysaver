@@ -133,8 +133,31 @@ describe('savings transactions and wishlist', () => {
       amountWon: -8000,
       externalPaymentWon: 2000,
       description: '책',
+      wishlistPurchase: {
+        itemId: second.wishlist[1].id,
+        sequence: 0,
+        nextItemId: second.wishlist[0].id,
+      },
     })
     expect(getSavingsBalance(purchased.savingsLedger)).toBe(-3000)
+  })
+
+  it('records both neighbors at purchase time without altering earlier purchase records', () => {
+    const first = saveWishlistItem(createEmptyFinanceState(), { name: '앞', amountWon: 100 }, time, idFactory(1))
+    const middle = saveWishlistItem(first, { name: '가운데', amountWon: 200 }, time, idFactory(2))
+    const all = saveWishlistItem(middle, { name: '뒤', amountWon: 300 }, time, idFactory(3))
+    const legacy = createSavingsEntry(all, {
+      kind: 'wishlist-purchase', amountWon: 10, occurredAt: time, recordedAt: time,
+    }, idFactory(4))
+    const funded = createSavingsEntry(legacy, {
+      kind: 'manual-deposit', amountWon: 10, occurredAt: time, recordedAt: time,
+    }, idFactory(5))
+    const purchased = purchaseWishlistItem(funded, uuid(2), time, time, 0, idFactory(6))
+
+    expect(purchased.savingsLedger.find(({ id }) => id === uuid(4))?.wishlistPurchase).toBeUndefined()
+    expect(purchased.savingsLedger.find(({ id }) => id === uuid(6))?.wishlistPurchase).toEqual({
+      itemId: uuid(2), sequence: 1, previousItemId: uuid(1), nextItemId: uuid(3),
+    })
   })
 
   it('rejects wishlist purchases when the balance is negative', () => {

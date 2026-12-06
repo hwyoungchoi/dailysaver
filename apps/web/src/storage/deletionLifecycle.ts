@@ -1,6 +1,8 @@
 import {
   assertZonedDateTime,
   calculateLedgerBalances,
+  createUuid,
+  getSavingsBalance,
   kstDateKeyFromInstant,
   oneKstCalendarYearAfter,
   restoreExpense,
@@ -13,6 +15,7 @@ import type {
   ExpenseDeletionEvent,
   ExpenseDeletionEventType,
   ExpenseRecord,
+  FinanceOperationRecord,
   FinancialDeletionAuditRecord,
   NotificationRecord,
   OverdraftRecord,
@@ -24,7 +27,10 @@ import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   notificationPreferences,
 } from '../domain/notifications'
-import type { SavingsRepository } from './repository'
+import { RevisionConflictError, type SavingsRepository } from './repository'
+import { BACKUP_SCHEMA_STORES } from './backupMigrations'
+import { assertSystemFinanceOperation, beginFinanceOperation, completeFinanceOperation, completedSystemFinanceOperation, operationFromSnapshot, systemFinanceOperationId } from './financeOperations'
+import { readFinanceSnapshot } from './financeRepository'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const SETTINGS_ID = 'app-settings'
@@ -65,16 +71,24 @@ export async function runDeletionMaintenance(
   now: string,
 ): Promise<DeletionMaintenanceResult> {
   assertZonedDateTime(now)
-  const [expenses, events, notifications, settings, savingsLedger, settlements, overdrafts] =
-    await Promise.all([
-      repository.list('expenses'),
-      repository.list('expenseDeletionEvents'),
-      repository.list('notifications'),
-      repository.get('settings', SETTINGS_ID),
-      repository.list('savingsLedger'),
-      repository.list('settlements'),
-      repository.list('overdrafts'),
-    ])
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await deletionMaintenanceAttempt(repository, now)
+    } catch (error) {
+      if (!(error instanceof RevisionConflictError) || attempt === 2) throw error
+    }
+  }
+}
+
+async function deletionMaintenanceAttempt(
+  repository: SavingsRepository,
+  now: string,
+): Promise<DeletionMaintenanceResult> {
+  const { records, revision } = await repository.readSnapshot(BACKUP_SCHEMA_STORES)
+  const { expenses, notifications, savingsLedger, settlements, overdrafts } = records
+  const events = records.expenseDeletionEvents
+  const settings = records.settings.find(({ id }) => id === SETTINGS_ID)
+  const operations: StorageOperation[] = []
   const settingsWithDefaults: AppSettings = {
     id: SETTINGS_ID,
     theme: 'system',
@@ -91,13 +105,44 @@ export async function runDeletionMaintenance(
   const nowMs = Date.parse(now)
   let remindersCreated = 0
   let expensesPurged = 0
+  const operationsById = new Map(records.financeOperations.map((item) => [item.id, item]))
+  const tombstonesByTarget = new Map(records.permanentDeletionIds
+    .filter((item) => item.store === 'expenses').map((item) => [item.targetId, item]))
+  const auditsById = new Map(records.financialDeletionAudits.map((item) => [item.id, item]))
+  const expensesById = new Map(expenses.map((item) => [item.id, item]))
+  for (const event of events.filter((item) => item.type === 'permanently-deleted')) {
+    const kind = 'permanent-expense-deletion'
+    const id = await systemFinanceOperationId(kind, event.deletionCycleId)
+    const operation = operationsById.get(id)
+    if (!operation) continue
+    await assertSystemFinanceOperation(operation, { kind, cycleId: event.deletionCycleId })
+    const tombstone = tombstonesByTarget.get(event.targetId)
+    const audit = auditsById.get(`financial-deletion-audit:${event.deletionCycleId}`)
+    const expense = expensesById.get(event.targetId)
+    if (!tombstone || !audit || audit.targetId !== event.targetId ||
+        (expense && (!tombstone.restorationExceptionAt || expense.deletionCycleId === event.deletionCycleId))) {
+      throw new Error(`영구 삭제 작업 ${id}의 삭제 이력과 감사 기록이 일치하지 않습니다.`)
+    }
+  }
+  const systemIds = new Set<string>()
+  async function recordSystemOperation(kind: string, cycleId: string): Promise<void> {
+    const id = await systemFinanceOperationId(kind, cycleId)
+    if (systemIds.has(id) || BACKUP_SCHEMA_STORES.some((store) => records[store].some((item) => item.id === id))) {
+      throw new Error(`삭제 유지보수 작업 ${id}의 이력이 이미 존재하거나 다른 데이터와 충돌합니다. 결과를 확인해 주세요.`)
+    }
+    systemIds.add(id)
+    operations.push({
+      type: 'add', store: 'financeOperations',
+      value: await completedSystemFinanceOperation(id, { kind, cycleId }, now, getSavingsBalance(savingsLedger)),
+    })
+  }
 
   for (const original of expenses) {
     const deletedAt = original.deletedAt
     if (!deletedAt) continue
     const expense = withRetentionMetadata(original)
     const dueAt = expense.permanentDeletionDueAt
-    if (!dueAt) {
+    if (!dueAt || !expense.deletionCycleId) {
       throw new Error(`지출 ${expense.id}의 영구 삭제 예정일을 계산하지 못했습니다.`)
     }
     if (
@@ -105,12 +150,12 @@ export async function runDeletionMaintenance(
       expense.deletionCycleId !== original.deletionCycleId ||
       expense.deletionReason !== original.deletionReason
     ) {
-      await repository.commit([{ type: 'put', store: 'expenses', value: expense }])
+      operations.push({ type: 'put', store: 'expenses', value: expense })
     }
 
     const deletedEvent = createExpenseDeletionEvent(expense, 'deleted', deletedAt)
     if (!existingEventIds.has(deletedEvent.id)) {
-      await repository.commit([{ type: 'put', store: 'expenseDeletionEvents', value: deletedEvent }])
+      operations.push({ type: 'put', store: 'expenseDeletionEvents', value: deletedEvent })
       existingEventIds.add(deletedEvent.id)
     }
     if (expense.permanentDeletionCancelledAt) continue
@@ -141,10 +186,11 @@ export async function runDeletionMaintenance(
             action: '삭제 관리에서 영구 삭제 취소',
           },
         }
-        await repository.commit([
+        await recordSystemOperation(reminder.type, expense.deletionCycleId)
+        operations.push(
           { type: 'put', store: 'expenseDeletionEvents', value: event },
           { type: 'put', store: 'notifications', value: notification },
-        ])
+        )
         existingEventIds.add(event.id)
         existingNotificationIds.add(notificationId)
         remindersCreated += 1
@@ -152,35 +198,28 @@ export async function runDeletionMaintenance(
     }
 
     if (dueMs <= nowMs) {
-      const current = await repository.get('expenses', expense.id)
-      if (!current?.deletedAt || current.permanentDeletionCancelledAt) continue
-      const currentWithMetadata = withRetentionMetadata(current)
-      const currentDueAt = currentWithMetadata.permanentDeletionDueAt
-      if (!currentDueAt || Date.parse(currentDueAt) > nowMs) continue
-      try {
-        await permanentlyDeleteExpense(
-          repository,
-          currentWithMetadata,
-          now,
-          savingsLedger,
-          settlements,
-          overdrafts,
-        )
-        expensesPurged += 1
-      } catch (error) {
-        const [remaining, audit] = await Promise.all([
-          repository.get('expenses', expense.id),
-          repository.get(
-            'financialDeletionAudits',
-            `financial-deletion-audit:${currentWithMetadata.deletionCycleId}`,
-          ),
-        ])
-        if (!remaining && audit) continue
-        if (remaining?.permanentDeletionCancelledAt) continue
-        throw error
+      await recordSystemOperation('permanent-expense-deletion', expense.deletionCycleId)
+      for (const notification of notifications) {
+        if (notification.type === 'permanent-deletion' &&
+            (notification.details?.expenseId === expense.id ||
+             notification.id === `deletion-notice:${expense.deletionCycleId}:30` ||
+             notification.id === `deletion-notice:${expense.deletionCycleId}:7`)) {
+          operations.push({
+            type: 'put', store: 'notifications', value: {
+              ...notification,
+              message: `영구 삭제된 지출 · 예정일 ${kstDateKeyFromInstant(dueAt)}`,
+            },
+          })
+        }
       }
+      operations.push(...permanentlyDeleteExpense(
+        expense, now, savingsLedger, settlements, overdrafts,
+        records.permanentDeletionIds, records.financialDeletionAudits,
+      ))
+      expensesPurged += 1
     }
   }
+  if (operations.length) await repository.commitIfRevision(operations, revision)
   return { remindersCreated, expensesPurged }
 }
 
@@ -196,9 +235,35 @@ export async function cancelScheduledExpenseDeletions(
   repository: SavingsRepository,
   expenseIds: readonly string[],
   now: string,
+  operationId = createUuid(),
 ): Promise<void> {
   assertZonedDateTime(now)
-  const expenses = await Promise.all(expenseIds.map((id) => repository.get('expenses', id)))
+  const operation = await beginFinanceOperation(repository, operationId, {
+    kind: 'cancel-scheduled-expense-deletions', expenseIds: [...expenseIds],
+  }, now)
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await cancelDeletionAttempt(repository, expenseIds, now, operation)
+      return
+    } catch (error) {
+      if (!(error instanceof RevisionConflictError) || attempt === 2) throw error
+    }
+  }
+}
+
+async function cancelDeletionAttempt(
+  repository: SavingsRepository,
+  expenseIds: readonly string[],
+  now: string,
+  operation: FinanceOperationRecord,
+): Promise<void> {
+  const snapshot = await readFinanceSnapshot(repository)
+  const existing = operationFromSnapshot(snapshot, operation)
+  if (existing.status === 'completed') {
+    if (existing.resultNeedsReview) throw new Error('영구 삭제 취소 결과의 장부 확인이 필요합니다.')
+    return
+  }
+  const expenses = expenseIds.map((id) => snapshot.state.expenses.find((expense) => expense.id === id))
   const updatedExpenses: ExpenseRecord[] = []
   for (const expense of expenses) {
     if (!expense?.deletedAt) throw new Error('삭제된 지출을 찾지 못했습니다.')
@@ -243,7 +308,14 @@ export async function cancelScheduledExpenseDeletions(
       },
     ]
   })
-  if (operations.length) await repository.commit(operations)
+  if (!operations.length) throw new Error('영구 삭제 취소 대상이 없습니다.')
+  const updatedById = new Map(updatedExpenses.map((expense) => [expense.id, expense]))
+  const next = {
+    ...snapshot.state,
+    expenses: snapshot.state.expenses.map((expense) => updatedById.get(expense.id) ?? expense),
+  }
+  operations.push({ type: 'put', store: 'financeOperations', value: completeFinanceOperation(snapshot, next, operation) })
+  await repository.commitIfRevision(operations, snapshot.revision)
 }
 
 export function restoreExpenseState(
@@ -266,14 +338,15 @@ function withRetentionMetadata(expense: ExpenseRecord): ExpenseRecord {
   }
 }
 
-async function permanentlyDeleteExpense(
-  repository: SavingsRepository,
+function permanentlyDeleteExpense(
   expense: ExpenseRecord,
   now: string,
   ledgerEntries: SavingsLedgerEntry[],
   settlements: DailySettlement[],
   overdrafts: OverdraftRecord[],
-): Promise<void> {
+  tombstones: PermanentDeletionRecord[],
+  audits: FinancialDeletionAuditRecord[],
+): StorageOperation[] {
   const expenseDate = kstDateKeyFromInstant(expense.occurredAt)
   const settlementIds = settlements
     .filter((settlement) => settlement.date === expenseDate)
@@ -298,7 +371,6 @@ async function permanentlyDeleteExpense(
     throw new Error(`지출 ${expense.id}과 연결된 저축 장부가 누락되어 영구 삭제를 중단했습니다.`)
   }
 
-  const tombstones = await repository.list('permanentDeletionIds')
   const currentTombstone = tombstones.find(
     (record) => record.store === 'expenses' && record.targetId === expense.id,
   )
@@ -307,7 +379,7 @@ async function permanentlyDeleteExpense(
     throw new Error(`지출 ${expense.id}의 삭제 예정 정보가 유효하지 않습니다.`)
   }
   const auditId = `financial-deletion-audit:${cycleId}`
-  if (await repository.get('financialDeletionAudits', auditId)) {
+  if (audits.some(({ id }) => id === auditId)) {
     throw new Error(`지출 ${expense.id}의 감사 기록이 이미 있어 중복 영구 삭제를 막았습니다.`)
   }
   const tombstone: PermanentDeletionRecord = {
@@ -351,6 +423,6 @@ async function permanentlyDeleteExpense(
     { type: 'put', store: 'expenseDeletionEvents', value: event },
     { type: 'delete', store: 'expenses', id: expense.id },
   ]
-  await repository.commit(operations)
+  return operations
 }
 

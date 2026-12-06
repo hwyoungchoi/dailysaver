@@ -150,6 +150,7 @@ const CAUSE_KINDS: Partial<Record<SavingsTransactionKind, MinusCause>> = {
 const CREDIT_KINDS = new Set<SavingsTransactionKind>([
   'daily-surplus',
   'manual-deposit',
+  'purchase-refund',
 ])
 
 export function createDateRange(

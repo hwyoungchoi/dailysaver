@@ -181,6 +181,18 @@ export function purchaseWishlistItem(
   if (getSavingsBalance(state.savingsLedger) < 0) {
     throw new RangeError('A negative savings balance must be recovered before wishlist purchases.')
   }
+  const activeItems = state.wishlist
+    .filter((candidate) => !candidate.deletedAt && !candidate.purchasedAt)
+    .sort((left, right) => left.sequence - right.sequence)
+  if (
+    activeItems.some((candidate) =>
+      !candidate.id || !Number.isSafeInteger(candidate.sequence) || candidate.sequence < 0,
+    ) ||
+    new Set(activeItems.map((candidate) => candidate.id)).size !== activeItems.length
+  ) {
+    throw new RangeError('Wishlist purchase order is invalid.')
+  }
+  const itemIndex = activeItems.findIndex((candidate) => candidate.id === item.id)
 
   const next = createSavingsEntry(
     state,
@@ -194,8 +206,21 @@ export function purchaseWishlistItem(
     },
     idFactory,
   )
+  const purchase = next.savingsLedger[next.savingsLedger.length - 1]
   return {
     ...next,
+    savingsLedger: [
+      ...next.savingsLedger.slice(0, -1),
+      {
+        ...purchase,
+        wishlistPurchase: {
+          itemId: item.id,
+          sequence: item.sequence,
+          previousItemId: activeItems[itemIndex - 1]?.id,
+          nextItemId: activeItems[itemIndex + 1]?.id,
+        },
+      },
+    ],
     wishlist: next.wishlist.map((candidate) =>
       candidate.id === id
         ? { ...candidate, purchasedAt: recordedAt, updatedAt: recordedAt }
@@ -212,6 +237,7 @@ export function savingsEntryKindLabel(kind: SavingsTransactionKind): string {
     'wishlist-purchase': '위시리스트 구매',
     'manual-deposit': '수동 저축 입금',
     'manual-withdrawal': '수동 저축 차감',
+    'purchase-refund': '구매 환불',
     cancellation: '거래 취소',
     correction: '정정 거래',
   }

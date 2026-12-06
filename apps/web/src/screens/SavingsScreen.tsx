@@ -3,26 +3,21 @@ import type { AppSettings, DateKey, SavingsLedgerEntry, WishlistItem } from '../
 import {
   addWon,
   calculateLedgerBalances,
-  createSavingsEntry,
-  createUuid,
-  deleteWishlistItem,
   getSavingsBalance,
   kstDateKeyFromInstant,
-  purchaseWishlistItem,
-  reorderWishlist,
-  saveWishlistItem,
   savingsEntryKindLabel,
-  settleOverdraft,
   type FinanceState,
 } from '../domain/finance'
-import { formatKoreanDateTime, formatWon, nowIsoDateTime, parseWonInput } from '../lib/format'
+import type { FinanceCommand } from '../domain/finance/commands'
+import { formatKoreanDateTime, formatWon, parseWonInput } from '../lib/format'
 import { MoneyField } from '../components/MoneyField'
+import { PurchaseRefundDetail } from './PurchaseRefundDetail'
 
 interface SavingsScreenProps {
   finance: FinanceState
   settings: AppSettings
   saving: boolean
-  onChange: (label: string, change: (state: FinanceState) => FinanceState) => Promise<boolean>
+  onChange: (label: string, command: FinanceCommand) => Promise<boolean>
   onSaveSettings: (settings: AppSettings) => Promise<boolean>
   onViewStatistics: () => void
 }
@@ -74,20 +69,10 @@ export function SavingsScreen({ finance, settings, saving, onChange, onSaveSetti
   async function savePurchase() {
     if (!purchaseName.trim() || !Number.isSafeInteger(purchaseWon) || purchaseWon < 1) return
     if (!Number.isSafeInteger(purchaseExternalWon) || purchaseExternalWon > purchaseWon) return
-    const saved = await onChange('직접 구매를 등록합니다.', (state) =>
-      createSavingsEntry(
-        state,
-        {
-          kind: 'direct-purchase',
-          amountWon: purchaseWon,
-          externalPaymentWon: purchaseExternalWon,
-          description: purchaseName,
-          occurredAt: nowIsoDateTime(),
-          recordedAt: nowIsoDateTime(),
-        },
-        createUuid,
-      ),
-    )
+    const saved = await onChange('직접 구매를 등록합니다.', {
+      kind: 'savings-entry', entryKind: 'direct-purchase', amountWon: purchaseWon,
+      externalPaymentWon: purchaseExternalWon, description: purchaseName,
+    })
     if (saved) {
       setPurchaseName('')
       setPurchaseAmount('')
@@ -104,19 +89,10 @@ export function SavingsScreen({ finance, settings, saving, onChange, onSaveSetti
     const expected = safeAdd(balance, changeAmount)
     if (expected === undefined) return
     if (!window.confirm(`저축 거래를 등록할까요?\n\n현재 잔액 ${formatWon(balance)}\n${manualType === 'manual-deposit' ? '입금' : '차감'} ${formatWon(manualWon)}\n예상 잔액 ${formatWon(expected)}`)) return
-    const saved = await onChange('저축 거래를 등록합니다.', (state) =>
-      createSavingsEntry(
-        state,
-        {
-          kind: manualType,
-          amountWon: manualWon,
-          description: reason || undefined,
-          occurredAt,
-          recordedAt: nowIsoDateTime(),
-        },
-        createUuid,
-      ),
-    )
+    const saved = await onChange('저축 거래를 등록합니다.', {
+      kind: 'savings-entry', entryKind: manualType, amountWon: manualWon,
+      externalPaymentWon: 0, description: reason, occurredAt,
+    })
     if (saved) {
       setManualAmount('')
       setManualReason('')
@@ -127,14 +103,10 @@ export function SavingsScreen({ finance, settings, saving, onChange, onSaveSetti
   async function saveWishlist() {
     if (!wishlistName.trim() || !wishlistAmount) return
     const amountWon = parseWonInput(wishlistAmount)
-    const saved = await onChange('위시리스트를 저장합니다.', (state) =>
-      saveWishlistItem(
-        state,
-        { id: wishlistEditor?.id, name: wishlistName, amountWon },
-        nowIsoDateTime(),
-        createUuid,
-      ),
-    )
+    const saved = await onChange('위시리스트를 저장합니다.', {
+      kind: 'wishlist-save', ...(wishlistEditor?.id ? { id: wishlistEditor.id } : {}),
+      name: wishlistName, amountWon,
+    })
     if (saved) closeWishlistEditor()
   }
 
@@ -156,16 +128,9 @@ export function SavingsScreen({ finance, settings, saving, onChange, onSaveSetti
     if (!Number.isSafeInteger(external) || external > wishlistBuy.amountWon) return
     const debit = wishlistBuy.amountWon - external
     if (!window.confirm(`${wishlistBuy.name}을(를) 구매할까요?\n\n현재 잔액 ${formatWon(balance)}\n저축 사용 ${formatWon(debit)}\n외부 결제 ${formatWon(external)}\n구매 후 잔액 ${formatWon(balance - debit)}`)) return
-    const bought = await onChange('위시리스트 구매를 기록합니다.', (state) =>
-      purchaseWishlistItem(
-        state,
-        wishlistBuy.id,
-        nowIsoDateTime(),
-        nowIsoDateTime(),
-        external,
-        createUuid,
-      ),
-    )
+    const bought = await onChange('위시리스트 구매를 기록합니다.', {
+      kind: 'wishlist-purchase', id: wishlistBuy.id, externalPaymentWon: external,
+    })
     if (bought) {
       setWishlistBuy(null)
       setWishlistExternal('')
@@ -174,9 +139,7 @@ export function SavingsScreen({ finance, settings, saving, onChange, onSaveSetti
 
   async function removeWishlistItem(item: WishlistItem) {
     if (!window.confirm(`${item.name} · ${formatWon(item.amountWon)} 항목을 위시리스트에서 삭제할까요?`)) return
-    await onChange('위시리스트 항목을 삭제합니다.', (state) =>
-      deleteWishlistItem(state, item.id, nowIsoDateTime()),
-    )
+    await onChange('위시리스트 항목을 삭제합니다.', { kind: 'wishlist-delete', id: item.id })
   }
 
   function moveWishlistItem(id: string, offset: -1 | 1) {
@@ -185,9 +148,7 @@ export function SavingsScreen({ finance, settings, saving, onChange, onSaveSetti
     if (currentIndex < 0 || targetIndex < 0 || targetIndex >= activeWishlist.length) return
     const nextIds = activeWishlist.map((item) => item.id)
     ;[nextIds[currentIndex], nextIds[targetIndex]] = [nextIds[targetIndex], nextIds[currentIndex]]
-    void onChange('위시리스트 순서를 저장합니다.', (state) =>
-      reorderWishlist(state, nextIds, nowIsoDateTime()),
-    )
+    void onChange('위시리스트 순서를 저장합니다.', { kind: 'wishlist-order', ids: nextIds })
   }
 
   async function settleOverdraftRecord(id: string) {
@@ -195,9 +156,7 @@ export function SavingsScreen({ finance, settings, saving, onChange, onSaveSetti
     if (!record) return
     const after = balance - record.amountWon
     if (!window.confirm(`예산 초과를 정산할까요?\n\n현재 저축 잔액 ${formatWon(balance)}\n차감 금액 ${formatWon(record.amountWon)}\n정산 후 잔액 ${formatWon(after)}`)) return
-    await onChange('미정산 초과 금액을 저축에서 차감합니다.', (state) =>
-      settleOverdraft(state, id, nowIsoDateTime(), createUuid),
-    )
+    await onChange('미정산 초과 금액을 저축에서 차감합니다.', { kind: 'settle-overdraft', id })
   }
 
   async function updateReasons(next: string[]): Promise<boolean> {
@@ -338,9 +297,7 @@ export function SavingsScreen({ finance, settings, saving, onChange, onSaveSetti
                     const to = nextIds.indexOf(item.id)
                     if (from < 0 || to < 0) return
                     nextIds.splice(to, 0, ...nextIds.splice(from, 1))
-                    void onChange('위시리스트 순서를 저장합니다.', (state) =>
-                      reorderWishlist(state, nextIds, nowIsoDateTime()),
-                    )
+                    void onChange('위시리스트 순서를 저장합니다.', { kind: 'wishlist-order', ids: nextIds })
                   }}
                 >
                   <span className="drag-handle" aria-label="끌어서 순서 변경">⠿</span>
@@ -517,6 +474,10 @@ export function SavingsScreen({ finance, settings, saving, onChange, onSaveSetti
                 <div><dt>거래 ID</dt><dd className="id-value">{activeTransaction.id}</dd></div>
                 {activeTransaction.externalPaymentWon !== undefined && <div><dt>외부 결제</dt><dd>{formatWon(activeTransaction.externalPaymentWon)}</dd></div>}
               </dl>
+              {(activeTransaction.kind === 'direct-purchase' || activeTransaction.kind === 'wishlist-purchase') &&
+                !finance.savingsLedger.some((entry) => entry.reversesEntryId === activeTransaction.id || entry.correctsEntryId === activeTransaction.id) && (
+                <PurchaseRefundDetail key={activeTransaction.id} finance={finance} purchase={activeTransaction} saving={saving} onChange={onChange} />
+              )}
             </section>
           </div>
         )}

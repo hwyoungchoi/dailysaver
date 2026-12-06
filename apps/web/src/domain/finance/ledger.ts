@@ -95,6 +95,7 @@ export function cancelLedgerEntry(
   if (!isUserManagedKind(original.kind)) {
     throw new Error('System ledger entries must be corrected through reconciliation.')
   }
+  assertPurchaseHasNoRefunds(entries, original)
   assertKindAmount(original.kind, original.amountWon, `ledger entry ${entryId}`)
   if (activeCancellation(entries, entryId)) {
     return [...entries]
@@ -131,6 +132,7 @@ export function restoreLedgerEntry(
   if (!isUserManagedKind(original.kind)) {
     throw new Error('System ledger entries must be corrected through reconciliation.')
   }
+  assertPurchaseHasNoRefunds(entries, original)
   assertKindAmount(original.kind, original.amountWon, `ledger entry ${entryId}`)
 
   const cancellation = activeCancellation(entries, entryId)
@@ -170,6 +172,7 @@ export function replaceUserLedgerEntry(
   if (!isUserManagedKind(original.kind)) {
     throw new Error('System ledger entries must be corrected through reconciliation.')
   }
+  assertPurchaseHasNoRefunds(entries, original)
   assertKindAmount(original.kind, original.amountWon, `ledger entry ${entryId}`)
   if (activeCancellation(entries, entryId)) {
     throw new Error(`Ledger entry ${entryId} is already cancelled.`)
@@ -264,6 +267,15 @@ function activeCancellation(
           entry.correctsEntryId === cancellation.id,
       ),
   )
+}
+
+function assertPurchaseHasNoRefunds(
+  entries: readonly SavingsLedgerEntry[],
+  original: SavingsLedgerEntry,
+): void {
+  if (entries.some((entry) => entry.refundEvent?.purchaseId === original.id)) {
+    throw new Error('환불 이력이 있는 구매는 거래를 수정하거나 취소할 수 없습니다.')
+  }
 }
 
 function isUserManagedKind(

@@ -14,7 +14,7 @@ import {
 } from '../domain/widgetPreferences'
 import type { BackupSnapshot } from './backupArchive'
 
-export const CURRENT_BACKUP_SCHEMA_VERSION = 4
+export const CURRENT_BACKUP_SCHEMA_VERSION = 7
 export const BACKUP_DATA_STRUCTURE_ID = 'haru-savings.finance-snapshot'
 export const BACKUP_SCHEMA_STORES: readonly BackupDataStore[] = [
   'settings',
@@ -30,7 +30,9 @@ export const BACKUP_SCHEMA_STORES: readonly BackupDataStore[] = [
   'permanentDeletionIds',
   'expenseDeletionEvents',
   'financialDeletionAudits',
+  'financeOperations',
 ]
+const SCHEMA_4_TO_6_STORES = BACKUP_SCHEMA_STORES.filter((store) => store !== 'financeOperations')
 const PREVIOUS_BACKUP_SCHEMA_STORES: readonly BackupDataStore[] = [
   'settings',
   'budgetRules',
@@ -102,6 +104,12 @@ export function migrateBackupData(input: BackupMigrationInput): BackupMigrationR
     } else if (schemaVersion === 3) {
       snapshot = migrateV3ToV4(snapshot, defaultsApplied)
       migrationSteps.push('v3 → v4: 거래 삭제 수명주기 및 금융 감사 기록 추가')
+    } else if (schemaVersion === 4) {
+      migrationSteps.push('v4 → v5: 기존 장부에 환불 이력이 없으면 빈 이력으로 유지')
+    } else if (schemaVersion === 5) {
+      migrationSteps.push('v5 → v6: 기존 구매에 취소 이력이 없으면 그대로 유지')
+    } else if (schemaVersion === 6) {
+      migrationSteps.push('v6 → v7: 기존 백업에 금융 작업 이력 기본값 추가')
     } else {
       throw new BackupMigrationError(
         `백업 스키마 ${schemaVersion}에서 현재 스키마로 변환하는 경로가 없습니다.`,
@@ -564,9 +572,9 @@ function matchesIncludedData(
 }
 
 function storesForSchema(schemaVersion: number): readonly BackupDataStore[] {
-  return schemaVersion >= CURRENT_BACKUP_SCHEMA_VERSION
+  return schemaVersion >= 7
     ? BACKUP_SCHEMA_STORES
-    : PREVIOUS_BACKUP_SCHEMA_STORES
+    : schemaVersion >= 4 ? SCHEMA_4_TO_6_STORES : PREVIOUS_BACKUP_SCHEMA_STORES
 }
 
 function countRecords(

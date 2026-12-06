@@ -28,6 +28,7 @@ import {
 } from '../domain/finance/negativeCsv'
 import type { NegativeCsvField } from '../domain/finance/negativeCsv'
 import type { FinanceState } from '../domain/finance'
+import { externalRefundsInRange } from '../domain/finance/purchaseRefunds'
 
 interface StatisticsScreenProps {
   finance: FinanceState
@@ -202,6 +203,12 @@ export function StatisticsScreen({ finance, initialSection, today }: StatisticsS
               <strong>{stats.unconfiguredDays}일</strong>
               <small>예산 내 사용일과 초과일에서 제외</small>
             </article>
+          </section>
+
+          <section className="panel section-panel" aria-label="외부 환불 통계">
+            <h2>외부 환불 실제 수령액</h2>
+            <strong>{formatWon(externalRefundsInRange(finance.savingsLedger, selectedRange.startDate, selectedRange.endDate))}</strong>
+            <p>수령일 기준이며 미수령 예정액은 포함하지 않습니다.</p>
           </section>
 
           <ComparisonTable

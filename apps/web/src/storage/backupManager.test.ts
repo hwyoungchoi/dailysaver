@@ -1,7 +1,12 @@
 import 'fake-indexeddb/auto'
 import { afterEach, describe, expect, it } from 'vitest'
 import { IndexedDbSavingsRepository } from './indexedDbRepository'
-import { previewBackupContent } from './backupArchive'
+import {
+  createBackupContent,
+  getOrCreateDeviceBackupKey,
+  previewBackupContent,
+  readBackupSnapshot,
+} from './backupArchive'
 import { createManualBackup, runAutomaticBackupIfDue } from './backupManager'
 
 const repositories: IndexedDbSavingsRepository[] = []
@@ -38,6 +43,58 @@ async function createRepository(name: string): Promise<IndexedDbSavingsRepositor
 }
 
 describe('backup manager', () => {
+  it('uses the same persisted key when two creators race', async () => {
+    const repository = await createRepository('device-key-race')
+    const commit = repository.commitIfRevision.bind(repository)
+    let arrivals = 0
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    repository.commitIfRevision = async (operations, revision) => {
+      if (operations.some((op) => op.store === 'deviceKeys' && op.type === 'put')) {
+        arrivals++
+        if (arrivals === 2) release()
+        await gate
+      }
+      await commit(operations, revision)
+    }
+    const now = '2026-12-06T03:00:00+09:00'
+    const keys = await Promise.all([
+      getOrCreateDeviceBackupKey(repository, now),
+      getOrCreateDeviceBackupKey(repository, now),
+    ])
+    const persisted = (await repository.get('deviceKeys', 'automatic-backup-key'))!.key
+    const snapshot = await readBackupSnapshot(repository)
+    for (const key of keys) {
+      const content = await createBackupContent(snapshot, {
+        compressed: false, encryption: { kind: 'device', key }, createdAt: now,
+      })
+      await expect(previewBackupContent(content, undefined, persisted))
+        .resolves.toMatchObject({ integrity: 'valid' })
+    }
+    expect(await repository.list('deviceKeys')).toHaveLength(1)
+  })
+
+  it('recomputes a manual backup when settings change during creation', async () => {
+    const repository = await createRepository('manual-race')
+    const commit = repository.commitIfRevision.bind(repository)
+    let injected = false
+    repository.commitIfRevision = async (operations, revision) => {
+      if (!injected && operations.some((op) => op.store === 'backupArtifacts' && op.type === 'put')) {
+        injected = true
+        const settings = (await repository.get('settings', 'app-settings'))!
+        await repository.commit([{ type: 'put', store: 'settings', value: { ...settings, theme: 'dark' } }])
+      }
+      await commit(operations, revision)
+    }
+    const artifact = await createManualBackup(repository, {
+      fileName: 'backup', compressed: false,
+    }, '2026-12-06T03:00:00+09:00')
+    expect(await repository.get('settings', 'app-settings')).toMatchObject({ theme: 'dark' })
+    const preview = await previewBackupContent(artifact.content)
+    expect(preview.snapshot.settings).toMatchObject([{ theme: 'dark' }])
+    expect(await repository.list('backupArtifacts')).toHaveLength(1)
+  })
+
   it('creates portable manual backups and remembers the chosen settings', async () => {
     const repository = await createRepository('manual-backup')
     const artifact = await createManualBackup(
@@ -193,7 +250,7 @@ describe('backup manager', () => {
 
   it('stops after three retries and records all four failed attempts', async () => {
     const repository = await createRepository('backup-retries')
-    await repository.commit([{
+    await repository.commitIfRevision([{
       type: 'put',
       store: 'expenses',
       value: {
@@ -204,7 +261,7 @@ describe('backup manager', () => {
         createdAt: '2026-12-06T03:00:00+09:00',
         updatedAt: '2026-12-06T03:00:00+09:00',
       },
-    }])
+    }], (await repository.readSnapshot([])).revision)
     for (const hour of [3, 4, 5, 6]) {
       await expect(
         runAutomaticBackupIfDue(

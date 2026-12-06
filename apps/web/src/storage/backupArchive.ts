@@ -6,6 +6,8 @@ import type {
   RepositoryRecordMap,
 } from '../domain/models'
 import { calculateLedgerBalances } from '../domain/finance/ledger'
+import { assertUuid } from '../domain/finance/ids'
+import { validateCancellationWishlist, validateRefundLedger } from '../domain/finance/purchaseRefunds'
 import { oneKstCalendarYearAfter } from '../domain/finance/dates'
 import {
   BACKUP_DATA_STRUCTURE_ID,
@@ -15,7 +17,11 @@ import {
   migrateBackupData,
   snapshotForCurrentBackup,
 } from './backupMigrations'
-import type { SavingsRepository } from './repository'
+import { RevisionConflictError, type SavingsRepository } from './repository'
+import {
+  PREVIEW_ONLY_SCHEMA_VERSION, SCHEMA_9_RESTORE_BLOCKED, migrateSchema8OperationForPreview,
+  validateSchema8Operations, validateSchema9Operations,
+} from './backupSchema9'
 
 export const BACKUP_DATA_STORES = BACKUP_SCHEMA_STORES
 export const CURRENT_APP_VERSION = '0.0.0'
@@ -48,6 +54,10 @@ export interface BackupPreview {
   expenseSamples: BackupSnapshot['expenses']
   savingsSamples: BackupSnapshot['savingsLedger']
   snapshot: BackupSnapshot
+  schema9Snapshot: BackupSnapshot
+  schema9MigrationSteps: string[]
+  storageTrust: 'portable-imported'
+  referenceWarnings: string[]
   integrity: 'valid'
 }
 
@@ -94,50 +104,21 @@ interface BackupEnvelope {
 export async function readBackupSnapshot(
   repository: SavingsRepository,
 ): Promise<BackupSnapshot> {
-  const [
-    settings,
-    budgetRules,
-    expenses,
-    savingsLedger,
-    settlements,
-    overdrafts,
-    wishlist,
-    notifications,
-    backupOperations,
-    errorLogs,
-    permanentDeletionIds,
-    expenseDeletionEvents,
-    financialDeletionAudits,
-  ] = await Promise.all([
-    repository.list('settings'),
-    repository.list('budgetRules'),
-    repository.list('expenses'),
-    repository.list('savingsLedger'),
-    repository.list('settlements'),
-    repository.list('overdrafts'),
-    repository.list('wishlist'),
-    repository.list('notifications'),
-    repository.list('backupOperations'),
-    repository.list('errorLogs'),
-    repository.list('permanentDeletionIds'),
-    repository.list('expenseDeletionEvents'),
-    repository.list('financialDeletionAudits'),
-  ])
-  return {
-    settings,
-    budgetRules,
-    expenses,
-    savingsLedger,
-    settlements,
-    overdrafts,
-    wishlist,
-    notifications,
-    backupOperations,
-    errorLogs,
-    permanentDeletionIds,
-    expenseDeletionEvents,
-    financialDeletionAudits,
-  }
+  const { records, revision } = await repository.readSnapshot(BACKUP_DATA_STORES)
+  snapshotRevisions.set(records, revision)
+  snapshotRepositories.set(records, repository)
+  return records
+}
+
+const snapshotRevisions = new WeakMap<BackupSnapshot, number>()
+const snapshotRepositories = new WeakMap<BackupSnapshot, SavingsRepository>()
+
+export function backupSnapshotRevision(snapshot: BackupSnapshot): number | undefined {
+  return snapshotRevisions.get(snapshot)
+}
+
+export function backupSnapshotRepository(snapshot: BackupSnapshot): SavingsRepository | undefined {
+  return snapshotRepositories.get(snapshot)
 }
 
 export async function createBackupContent(
@@ -275,14 +256,14 @@ export async function previewBackupContent(
   }
   if (
     payload.schemaVersion !== undefined &&
-    payload.schemaVersion > CURRENT_BACKUP_SCHEMA_VERSION
+      payload.schemaVersion > PREVIEW_ONLY_SCHEMA_VERSION
   ) {
     throw new BackupMigrationError(
       `백업 스키마 ${payload.schemaVersion}은 현재 버전 ${CURRENT_BACKUP_SCHEMA_VERSION}보다 새 버전입니다. 최신 앱에서 복원해 주세요.`,
       payload.schemaVersion,
     )
   }
-  const integrityData = payload.schemaVersion === CURRENT_BACKUP_SCHEMA_VERSION
+  const integrityData = payload.schemaVersion !== undefined && payload.schemaVersion >= 5
     ? {
         schemaVersion: payload.schemaVersion,
         dataStructureId: payload.dataStructureId,
@@ -291,8 +272,92 @@ export async function previewBackupContent(
       }
     : payload.data
   const expectedHash = await sha256(new TextEncoder().encode(JSON.stringify(integrityData)))
-  if (payload.sha256 !== expectedHash) {
+  const legacyMetadataHash = payload.schemaVersion !== undefined && payload.schemaVersion < 5 &&
+    payload.dataStructureId !== undefined && payload.includedData !== undefined
+    ? await sha256(new TextEncoder().encode(JSON.stringify({
+        schemaVersion: payload.schemaVersion,
+        dataStructureId: payload.dataStructureId,
+        includedData: payload.includedData,
+        data: payload.data,
+      })))
+    : undefined
+  if (payload.sha256 !== expectedHash && payload.sha256 !== legacyMetadataHash) {
     throw new Error('백업 데이터 무결성 검사에 실패했습니다.')
+  }
+  if (payload.schemaVersion === 8 || payload.schemaVersion === PREVIEW_ONLY_SCHEMA_VERSION) {
+    if (payload.dataStructureId !== BACKUP_DATA_STRUCTURE_ID ||
+        JSON.stringify(payload.includedData) !== JSON.stringify(BACKUP_DATA_STORES) ||
+        !isRecord(payload.data)) {
+      throw new Error('백업의 데이터 구조 또는 포함 항목 명세가 올바르지 않습니다.')
+    }
+    if (payload.schemaVersion === 8) validateSchema8Operations(payload.data.financeOperations)
+    else validateSchema9Operations(payload.data.financeOperations)
+    const operationIds = new Set(payload.data.financeOperations.map(({ id }) => id))
+    for (const store of BACKUP_DATA_STORES) {
+      if (store === 'financeOperations') continue
+      const entries: unknown = payload.data[store]
+      if (!Array.isArray(entries)) throw new Error(`백업 데이터 '${store}'가 없습니다.`)
+      for (const entry of entries) {
+        if (isRecord(entry) && typeof entry.id === 'string' && operationIds.has(entry.id)) {
+          throw new Error(`백업 전체에 중복 UUID ${entry.id}가 있습니다.`)
+        }
+      }
+    }
+    const validationData = { ...payload.data, financeOperations: [] }
+    const validation = migrateBackupData({
+      schemaVersion: CURRENT_BACKUP_SCHEMA_VERSION,
+      formatVersion: payload.formatVersion,
+      dataStructureId: payload.dataStructureId,
+      includedData: payload.includedData,
+      data: validationData,
+    })
+    validateBackupSnapshot(validation.snapshot)
+    const snapshot = {
+      ...payload.data,
+      financeOperations: payload.schemaVersion === 8
+        ? payload.data.financeOperations.map(migrateSchema8OperationForPreview)
+        : payload.data.financeOperations,
+      __schema9PreviewOnly: true,
+    }
+    validateSchema9Operations(snapshot.financeOperations)
+    const referenceWarnings: string[] = []
+    const recordIdsByStore = new Map(BACKUP_DATA_STORES.map((store) =>
+      [store, new Set(snapshot[store].map(({ id }) => id))] as const,
+    ))
+    for (const operation of snapshot.financeOperations) {
+      const references = operation.legacySchema8?.result?.records ?? operation.result?.records ?? []
+      for (const reference of references) {
+        const present = recordIdsByStore.get(reference.store)?.has(reference.id) ?? false
+        const deleted = 'change' in reference && reference.change === 'deleted'
+        if (present === deleted) {
+          referenceWarnings.push(`작업 ${operation.id}의 기록 ${reference.id}은 현재 스냅샷과 대조가 필요합니다.`)
+        }
+      }
+    }
+    for (const entry of snapshot.savingsLedger) {
+      if (!isRecord(entry) || entry.operationId === undefined) continue
+      if (typeof entry.operationId !== 'string') throw new Error('저축 거래의 작업 ID가 올바르지 않습니다.')
+      assertUuid(entry.operationId)
+      if (!operationIds.has(entry.operationId)) {
+        referenceWarnings.push(`저축 거래 ${entry.id}의 작업 ${entry.operationId}을 확인할 수 없습니다.`)
+      }
+    }
+    const counts = countSnapshot(snapshot)
+    return {
+      createdAt: payload.createdAt, appVersion: payload.appVersion,
+      currentAppVersion: CURRENT_APP_VERSION, formatVersion: envelope.formatVersion,
+      sourceSchemaVersion: payload.schemaVersion, schemaVersion: PREVIEW_ONLY_SCHEMA_VERSION,
+      dataStructureId: BACKUP_DATA_STRUCTURE_ID, includedData: BACKUP_DATA_STORES,
+      migrationRequired: payload.schemaVersion === 8,
+      migrationSteps: payload.schemaVersion === 8 ? ['v8 → v9: 금융 작업을 확인 필요 증거로 변환'] : [],
+      schema9MigrationSteps: payload.schemaVersion === 8 ? ['v8 → v9: 금융 작업을 확인 필요 증거로 변환'] : [],
+      defaultsApplied: [],
+      countsBefore: counts, countsAfter: counts, includedCounts: counts,
+      compressed: envelope.compressed, encrypted: envelope.encrypted, encryption: envelope.encryption,
+      sizeBytes: new TextEncoder().encode(content).byteLength,
+      expenseSamples: snapshot.expenses.slice(0, 5), savingsSamples: snapshot.savingsLedger.slice(0, 5),
+      snapshot, schema9Snapshot: snapshot, storageTrust: 'portable-imported', referenceWarnings, integrity: 'valid',
+    }
   }
   const migration = migrateBackupData({
     schemaVersion: payload.schemaVersion,
@@ -302,6 +367,17 @@ export async function previewBackupContent(
     data: payload.data,
   })
   validateBackupSnapshot(migration.snapshot)
+  const schema8Snapshot = {
+    ...migration.snapshot,
+    financeOperations: migration.snapshot.financeOperations.map((operation) => ({ ...operation })),
+  }
+  validateSchema8Operations(schema8Snapshot.financeOperations)
+  const schema9Snapshot = {
+    ...schema8Snapshot,
+    financeOperations: schema8Snapshot.financeOperations.map(migrateSchema8OperationForPreview),
+    __schema9PreviewOnly: true,
+  }
+  validateSchema9Operations(schema9Snapshot.financeOperations)
 
   return {
     createdAt: payload.createdAt,
@@ -325,6 +401,14 @@ export async function previewBackupContent(
     expenseSamples: migration.snapshot.expenses.slice(0, 5),
     savingsSamples: migration.snapshot.savingsLedger.slice(0, 5),
     snapshot: migration.snapshot,
+    schema9Snapshot,
+    schema9MigrationSteps: [
+      ...migration.migrationSteps,
+      'v7 → v8: 기존 금융 작업 필드 보존',
+      'v8 → v9: 금융 작업을 확인 필요 증거로 변환',
+    ],
+    storageTrust: 'portable-imported',
+    referenceWarnings: [],
     integrity: 'valid',
   }
 }
@@ -333,20 +417,25 @@ export async function getOrCreateDeviceBackupKey(
   repository: SavingsRepository,
   createdAt: string,
 ): Promise<CryptoKey> {
-  const existing = await repository.get('deviceKeys', 'automatic-backup-key')
-  if (existing) return existing.key
-  const key = await crypto.subtle.generateKey(
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  )
-  const record: BackupDeviceKey = {
-    id: 'automatic-backup-key',
-    key,
-    createdAt,
+  let key: CryptoKey | undefined
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { records, revision } = await repository.readSnapshot(['deviceKeys'])
+    const existing = records.deviceKeys.find(({ id }) => id === 'automatic-backup-key')
+    if (existing) return existing.key
+    key ??= await crypto.subtle.generateKey(
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    )
+    const record: BackupDeviceKey = { id: 'automatic-backup-key', key, createdAt }
+    try {
+      await repository.commitIfRevision([{ type: 'put', store: 'deviceKeys', value: record }], revision)
+      return key
+    } catch (error) {
+      if (!(error instanceof RevisionConflictError) || attempt === 2) throw error
+    }
   }
-  await repository.commit([{ type: 'put', store: 'deviceKeys', value: record }])
-  return key
+  throw new Error('기기 백업 키를 만들지 못했습니다.')
 }
 
 export function createBackupArtifact(
@@ -476,6 +565,7 @@ export function countSnapshot(
 
 export function validateBackupSnapshot(value: unknown): asserts value is BackupSnapshot {
   if (!isRecord(value)) throw new Error('백업에 데이터 목록이 없습니다.')
+  if (value.__schema9PreviewOnly !== undefined) throw new Error(SCHEMA_9_RESTORE_BLOCKED)
   const globalIds = new Set<string>()
   for (const store of BACKUP_DATA_STORES) {
     const records = value[store]
@@ -496,6 +586,33 @@ export function validateBackupSnapshot(value: unknown): asserts value is BackupS
     }
   }
   const snapshot = value as unknown as BackupSnapshot
+  for (const operation of snapshot.financeOperations) {
+    if (
+      !isRecord(operation) ||
+      Object.keys(operation).some((key) => !['id', 'requestSalt', 'requestDigest', 'status', 'createdAt', 'result', 'resultNeedsReview'].includes(key)) ||
+      typeof operation.requestSalt !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(operation.requestDigest) ||
+      !Number.isFinite(Date.parse(operation.createdAt)) ||
+      (operation.resultNeedsReview !== undefined && typeof operation.resultNeedsReview !== 'boolean') ||
+      (operation.status !== 'pending' && operation.status !== 'completed') ||
+      (operation.status === 'pending' && (operation.result !== undefined || operation.resultNeedsReview !== undefined)) ||
+      (operation.status === 'completed' && (
+        !isRecord(operation.result) ||
+        Object.keys(operation.result).some((key) => !['balanceWon', 'records'].includes(key)) ||
+        !Number.isSafeInteger(operation.result.balanceWon) ||
+        !Array.isArray(operation.result.records) ||
+        operation.result.records.some((entry) =>
+          !isRecord(entry) ||
+          Object.keys(entry).some((key) => !['store', 'id'].includes(key)) ||
+          !['budgetRules', 'expenses', 'savingsLedger', 'settlements', 'overdrafts', 'wishlist'].includes(String(entry.store)) ||
+          typeof entry.id !== 'string' || entry.id.length === 0)
+      ))
+    ) {
+      throw new Error(`금융 작업 ${operation.id}의 이력이 올바르지 않습니다.`)
+    }
+    assertUuid(operation.id)
+    assertUuid(operation.requestSalt)
+  }
   const tombstoneTargets = new Set<string>()
   for (const tombstone of snapshot.permanentDeletionIds) {
     const target = `${tombstone.store}:${tombstone.targetId}`
@@ -583,6 +700,25 @@ export function validateBackupSnapshot(value: unknown): asserts value is BackupS
     }
   }
   calculateLedgerBalances(snapshot.savingsLedger)
+  validateRefundLedger(snapshot.savingsLedger)
+  validateCancellationWishlist(snapshot.savingsLedger, snapshot.wishlist)
+  for (const entry of snapshot.savingsLedger) {
+    if (entry.wishlistPurchase === undefined) continue
+    const link = entry.wishlistPurchase
+    if (
+      entry.kind !== 'wishlist-purchase' ||
+      !isRecord(link) ||
+      typeof link.itemId !== 'string' || !link.itemId ||
+      !Number.isSafeInteger(link.sequence) || link.sequence < 0 ||
+      (link.previousItemId !== undefined && (typeof link.previousItemId !== 'string' || !link.previousItemId)) ||
+      (link.nextItemId !== undefined && (typeof link.nextItemId !== 'string' || !link.nextItemId)) ||
+      link.previousItemId === link.itemId ||
+      link.nextItemId === link.itemId ||
+      (link.previousItemId !== undefined && link.previousItemId === link.nextItemId)
+    ) {
+      throw new Error(`위시 구매 ${entry.id}의 항목 또는 순서 정보가 올바르지 않습니다.`)
+    }
+  }
 
   const settlementsByDate = new Set<string>()
   for (const settlement of snapshot.settlements) {

@@ -1,10 +1,33 @@
-import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
-import { createEmptyFinanceState } from '../domain/finance'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createEmptyFinanceState, createSavingsEntry } from '../domain/finance'
+import { appendPurchaseRefund } from '../domain/finance/purchaseRefunds'
 import type { BudgetRule, ExpenseRecord, SavingsLedgerEntry } from '../domain/models'
 import { StatisticsScreen } from './StatisticsScreen'
 
+afterEach(cleanup)
+
 describe('StatisticsScreen', () => {
+  it('counts external refunds on their received date and excludes pending amounts', () => {
+    const now = '2026-03-04T12:00:00+09:00'
+    const ids = () => crypto.randomUUID()
+    const purchase = createSavingsEntry(createEmptyFinanceState(), {
+      kind: 'direct-purchase', amountWon: 5000, externalPaymentWon: 3000,
+      occurredAt: now, recordedAt: now,
+    }, ids)
+    const id = purchase.savingsLedger[0].id
+    const promised = appendPurchaseRefund(purchase, id, {
+      kind: 'refund', savingsWon: 0, externalExpectedWon: 3000, occurredAt: now,
+    }, now, ids)
+    const received = appendPurchaseRefund(promised, id, {
+      kind: 'external-receipt', externalReceivedWon: 1000, occurredAt: '2026-03-03T12:00:00+09:00',
+    }, now, ids)
+    render(<StatisticsScreen finance={received} initialSection="overview" today="2026-03-04" />)
+    const box = screen.getByRole('region', { name: '외부 환불 통계' })
+    expect(within(box).getByText('1,000원')).toBeTruthy()
+    expect(within(box).queryByText('3,000원')).toBeNull()
+  })
+
   it('updates summary, comparisons, and charts from a single weekly/custom period selector', () => {
     const finance = createEmptyFinanceState()
     const budget: BudgetRule = {

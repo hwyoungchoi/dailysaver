@@ -22,6 +22,7 @@ const emptySnapshot: BackupSnapshot = {
   permanentDeletionIds: [],
   expenseDeletionEvents: [],
   financialDeletionAudits: [],
+  financeOperations: [],
 }
 
 describe('portable JSON backup archives', () => {

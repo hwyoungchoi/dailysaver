@@ -1,22 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  changeBudgetRule,
   createUuid,
-  deleteExpense,
-  deleteDateBudgetRule,
   getSavingsBalance,
-  kstDateKeyFromInstant,
-  saveExpense,
   type BudgetRuleDraft,
   type FinanceState,
 } from './domain/finance'
 import type {
   AppSettings,
   DateKey,
+  FinanceOperationRecord,
   NotificationRecord,
   NotificationType,
   StorageOperation,
 } from './domain/models'
+import { applyFinanceCommand, type FinanceCommand } from './domain/finance/commands'
 import { currentKstDate, formatWon, nowIsoDateTime } from './lib/format'
 import { BudgetScreen } from './screens/BudgetScreen'
 import { ExpenseEditor, type ExpenseDraftInput } from './screens/ExpenseEditor'
@@ -27,8 +24,15 @@ import { StatisticsScreen } from './screens/StatisticsScreen'
 import { BackupScreen } from './screens/BackupScreen'
 import { DeletedExpensesScreen } from './screens/DeletedExpensesScreen'
 import type { ExpenseRecord } from './domain/models'
-import { loadFinanceState, commitFinanceState } from './storage/financeRepository'
+import {
+  commitFinanceSnapshot,
+  MAX_FINANCE_ATTEMPTS,
+  readFinanceSnapshot,
+  sameFinanceState,
+  type FinanceSnapshot,
+} from './storage/financeRepository'
 import { IndexedDbSavingsRepository } from './storage/indexedDbRepository'
+import { RevisionConflictError } from './storage/repository'
 import {
   DEFAULT_WIDGET_PREFERENCES,
   normalizeWidgetPreferences,
@@ -45,9 +49,9 @@ import {
 import {
   cancelScheduledExpenseDeletions,
   createExpenseDeletionEvent,
-  restoreExpenseState,
   runDeletionMaintenance,
 } from './storage/deletionLifecycle'
+import { beginFinanceOperation, completeFinanceOperation, FinanceOperationConflictError, operationFromSnapshot } from './storage/financeOperations'
 import {
   backupRecommendation,
   DEFAULT_NOTIFICATION_PREFERENCES,
@@ -59,6 +63,7 @@ import {
 type AppPage = 'home' | 'expenses' | 'savings' | 'statistics' | 'settings'
 type SettingsPage = 'budget' | 'appearance' | 'notifications' | 'backup' | 'deletions'
 type StatisticsSection = 'overview' | 'negative'
+type OperationAttemptStatus = 'running' | 'retryable' | 'conflict' | 'unknown'
 
 const navigation: { id: AppPage; label: string; icon: string }[] = [
   { id: 'home', label: '홈', icon: '⌂' },
@@ -103,8 +108,35 @@ function App() {
   const [saving, setSaving] = useState(false)
   const savingRef = useRef(false)
   const maintenanceRunning = useRef(false)
+  const financeSnapshotRef = useRef<FinanceSnapshot | null>(null)
   const [error, setError] = useState('')
+  const [financeOperations, setFinanceOperations] = useState<FinanceOperationRecord[]>([])
+  const [retryOperationId, setRetryOperationId] = useState('')
+  const [operationAttempts, setOperationAttempts] = useState<Record<string, OperationAttemptStatus>>({})
   const [expenseEditor, setExpenseEditor] = useState<{ expense?: ExpenseRecord } | null>(null)
+
+  const publishFinance = useCallback(async (snapshot: FinanceSnapshot): Promise<void> => {
+    const current = financeSnapshotRef.current
+    if (current && snapshot.revision < current.revision) return
+    if (
+      current && snapshot.revision === current.revision &&
+      getSavingsBalance(current.state.savingsLedger) !== getSavingsBalance(snapshot.state.savingsLedger)
+    ) {
+      const reason = new Error(
+        `같은 저장소 revision ${snapshot.revision}의 화면 잔액과 장부 잔액이 일치하지 않습니다. 장부 건수: 화면 ${current.state.savingsLedger.length}, 저장소 ${snapshot.state.savingsLedger.length}.`,
+      )
+      setError(reason.message)
+      try {
+        await logApplicationError(repository, 'finance-balance-mismatch', reason, nowIsoDateTime())
+      } catch (logReason) {
+        setError(`${reason.message} 오류 이력도 저장하지 못했어요: ${errorMessage(logReason)}`)
+      }
+      throw reason
+    }
+    financeSnapshotRef.current = snapshot
+    setFinance(snapshot.state)
+    setFinanceOperations(snapshot.financeOperations.map((operation) => operationFromSnapshot(snapshot, operation)))
+  }, [repository])
 
   useEffect(() => {
     let active = true
@@ -117,7 +149,7 @@ function App() {
         )
         await cleanupExpiredRollbackArtifacts(repository, new Date().toISOString())
         const [loadedFinance, storedSettings, storedNotifications] = await Promise.all([
-          loadFinanceState(repository),
+          readFinanceSnapshot(repository),
           repository.get('settings', defaultSettings.id),
           repository.list('notifications'),
         ])
@@ -154,10 +186,10 @@ function App() {
         if (active) {
           if (interruptedRestores > 0) {
             setError(
-              `앱이 종료되어 중단된 복원 ${interruptedRestores}건을 실패로 기록했습니다. 기존 데이터는 유지됐습니다.`,
+              `소유권을 확인할 수 없는 복원 ${interruptedRestores}건이 있습니다. 재실행하기 전에 작업 이력과 데이터를 확인해 주세요.`,
             )
           }
-          setFinance(loadedFinance)
+          await publishFinance(loadedFinance)
           setSettings(loadedSettings)
           setNotifications(nextNotifications.sort(compareNotificationsNewestFirst))
           setLoading(false)
@@ -173,7 +205,7 @@ function App() {
     return () => {
       active = false
     }
-  }, [repository])
+  }, [publishFinance, repository])
 
   useEffect(() => {
     document.documentElement.dataset.theme = settings.theme
@@ -182,14 +214,33 @@ function App() {
   useEffect(() => {
     if (loading) return
     let active = true
+    const refresh = () => {
+      void readFinanceSnapshot(repository)
+        .then(async (snapshot) => {
+          if (active) await publishFinance(snapshot)
+        })
+        .catch((reason: unknown) => {
+          if (active) setError(`금융 데이터를 새로고침하지 못했어요: ${errorMessage(reason)}`)
+        })
+    }
+    const unsubscribe = repository.subscribeFinanceChanges(refresh)
+    refresh()
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [loading, publishFinance, repository])
+
+  useEffect(() => {
+    if (loading) return
+    let active = true
     const runCatchUp = async () => {
       if (maintenanceRunning.current) return
       maintenanceRunning.current = true
       const now = new Date().toISOString()
-      let updatedFinance: FinanceState | undefined
       try {
         try {
-          updatedFinance = await settlementScheduler.catchUp(now)
+          await settlementScheduler.catchUp(now)
         } catch (reason) {
           const message = errorMessage(reason)
           if (active) setError(`누락 정산을 처리하지 못했어요. ${message}`)
@@ -222,10 +273,7 @@ function App() {
           }
         }
         try {
-          const deletionResult = await runDeletionMaintenance(repository, new Date().toISOString())
-          if (deletionResult.expensesPurged > 0) {
-            updatedFinance = await loadFinanceState(repository)
-          }
+          await runDeletionMaintenance(repository, new Date().toISOString())
         } catch (reason) {
           const message = errorMessage(reason)
           if (active) setError(`삭제 보관 작업을 처리하지 못했어요. ${message}`)
@@ -237,7 +285,7 @@ function App() {
         }
         if (active) {
           try {
-            if (updatedFinance) setFinance(updatedFinance)
+            await publishFinance(await readFinanceSnapshot(repository))
             const currentSettings = await repository.get('settings', defaultSettings.id)
             const currentNotifications = await repository.list('notifications')
             const reminder = backupRecommendation(
@@ -288,79 +336,170 @@ function App() {
       window.removeEventListener('focus', runCatchUp)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [loading, repository, settlementScheduler])
+  }, [loading, publishFinance, repository, settlementScheduler])
 
   async function applyFinanceChange(
     label: string,
-    change: (state: FinanceState) => FinanceState,
-    affectedDate?: DateKey,
-    additionalOperations: readonly StorageOperation[] = [],
+    command: FinanceCommand,
   ): Promise<boolean> {
-    if (!finance || savingRef.current) return false
+    if (!finance) {
+      setError('금융 데이터를 불러오지 못해 저장할 수 없습니다.')
+      return false
+    }
+    if (savingRef.current) {
+      setError('다른 저장 작업이 진행 중입니다. 완료 후 다시 시도해 주세요.')
+      return false
+    }
     savingRef.current = true
     setSaving(true)
     setError('')
+    const operationId = retryOperationId || createUuid()
+    setRetryOperationId(operationId)
+    setOperationAttempts((current) => ({ ...current, [operationId]: 'running' }))
     try {
-      const next = change(finance)
-      const changedSettlements = finance.settlements
-        .filter((previous) => !affectedDate || previous.date >= affectedDate)
-        .map((previous) => ({
-          before: previous,
-          after: next.settlements.find((settlement) => settlement.id === previous.id),
-        }))
-        .filter(({ before, after }) => JSON.stringify(before) !== JSON.stringify(after))
-
-      if (changedSettlements.length > 0) {
-        const details = changedSettlements
-          .slice(0, 5)
-          .map(({ before, after }) => {
-            if (!after) return `${before.date}: 정산 기록 변경`
-            return `${before.date}: 예산 ${formatWon(before.budgetAmountWon)} → ${formatWon(after.budgetAmountWon)}, 지출 ${formatWon(before.totalExpensesWon)} → ${formatWon(after.totalExpensesWon)}, 저축 ${formatWon(before.creditedSurplusWon)} → ${formatWon(after.creditedSurplusWon)}, 초과 ${formatWon(before.overrunAmountWon)} → ${formatWon(after.overrunAmountWon)}`
-          })
-          .join('\n')
-        const balanceDetail =
-          `저축 잔액: ${formatWon(getSavingsBalance(finance.savingsLedger))} → ${formatWon(getSavingsBalance(next.savingsLedger))}`
-        const more =
-          changedSettlements.length > 5
-            ? `\n외 ${changedSettlements.length - 5}일`
-            : ''
-        if (!window.confirm(`${label}\n\n${details}${more}\n${balanceDetail}\n\n변경 사항을 반영할까요?`)) {
-          return false
+      const now = nowIsoDateTime()
+      const operation = await beginFinanceOperation(repository, operationId, command, now)
+      let confirmedState = finance
+      for (let attempt = 0; attempt < MAX_FINANCE_ATTEMPTS; attempt += 1) {
+        const snapshot = await readFinanceSnapshot(repository)
+        const currentOperation = operationFromSnapshot(snapshot, operation)
+        if (currentOperation.status === 'completed') {
+          await publishFinance(snapshot)
+          if (currentOperation.resultNeedsReview) {
+            throw new Error(`작업 ${operationId}은 완료되었지만 현재 장부에서 결과를 확인해야 합니다. 다시 실행하지 않았습니다.`)
+          }
+          setRetryOperationId('')
+          return true
         }
-      }
+        const previous = snapshot.state
+        const next = applyFinanceCommand(previous, command, now, createUuid)
+        const affectedDate = command.kind === 'change-budget' || command.kind === 'delete-date-budget'
+          ? command.date : undefined
+        if (!sameFinanceState(confirmedState, previous)) {
+          const previousIds = new Set(previous.savingsLedger.map(({ id }) => id))
+          const ledgerDetails = next.savingsLedger
+            .filter(({ id }) => !previousIds.has(id))
+            .map((entry) => `${entry.description || entry.kind}: ${formatWon(entry.amountWon)}`)
+            .join('\n')
+          if (!window.confirm(`${label}\n\n다른 작업으로 금융 데이터가 변경되어 최신 상태로 다시 계산했습니다.\n현재 저축 잔액 ${formatWon(getSavingsBalance(previous.savingsLedger))}\n변경 후 잔액 ${formatWon(getSavingsBalance(next.savingsLedger))}${ledgerDetails ? `\n${ledgerDetails}` : ''}\n\n변경 사항을 반영할까요?`)) {
+            await publishFinance(snapshot)
+            return false
+          }
+        }
+        confirmedState = previous
+        const changedSettlements = previous.settlements
+          .filter((settlement) => !affectedDate || settlement.date >= affectedDate)
+          .map((settlement) => ({
+            before: settlement,
+            after: next.settlements.find((item) => item.id === settlement.id),
+          }))
+          .filter(({ before, after }) => JSON.stringify(before) !== JSON.stringify(after))
 
-      const newNotifications = notificationsForFinanceChange(
-        finance,
-        next,
-        currentKstDate(),
-        nowIsoDateTime(),
-        createUuid,
-        settings,
-      )
-      await commitFinanceState(
-        repository,
-        finance,
-        next,
-        [
-          ...additionalOperations,
-          ...newNotifications.map((value) => ({
-            type: 'put' as const,
-            store: 'notifications' as const,
-            value,
-          })),
-        ],
-      )
-      setFinance(next)
-      if (newNotifications.length > 0) {
-        setNotifications((current) =>
-          [...current, ...newNotifications].sort(compareNotificationsNewestFirst),
+        if (changedSettlements.length > 0) {
+          const details = changedSettlements
+            .slice(0, 5)
+            .map(({ before, after }) => {
+              if (!after) return `${before.date}: 정산 기록 변경`
+              return `${before.date}: 예산 ${formatWon(before.budgetAmountWon)} → ${formatWon(after.budgetAmountWon)}, 지출 ${formatWon(before.totalExpensesWon)} → ${formatWon(after.totalExpensesWon)}, 저축 ${formatWon(before.creditedSurplusWon)} → ${formatWon(after.creditedSurplusWon)}, 초과 ${formatWon(before.overrunAmountWon)} → ${formatWon(after.overrunAmountWon)}`
+            })
+            .join('\n')
+          const balanceDetail =
+            `저축 잔액: ${formatWon(getSavingsBalance(previous.savingsLedger))} → ${formatWon(getSavingsBalance(next.savingsLedger))}`
+          const more =
+            changedSettlements.length > 5
+              ? `\n외 ${changedSettlements.length - 5}일`
+              : ''
+          if (!window.confirm(`${label}\n\n${details}${more}\n${balanceDetail}\n\n변경 사항을 반영할까요?`)) {
+            await publishFinance(snapshot)
+            return false
+          }
+        }
+
+        const newNotifications = notificationsForFinanceChange(
+          previous,
+          next,
+          currentKstDate(),
+          nowIsoDateTime(),
+          createUuid,
+          snapshot.settings ?? defaultSettings,
         )
+        const deletionEvents: StorageOperation[] = []
+        if (command.kind === 'delete-expense' && !previous.expenses.find((item) => item.id === command.expenseId)?.deletedAt) {
+          const deleted = next.expenses.find((item) => item.id === command.expenseId)
+          if (!deleted?.deletedAt || !deleted.permanentDeletionDueAt || !deleted.deletionCycleId) {
+            throw new Error('삭제 거래의 보관 정보를 찾지 못했습니다.')
+          }
+          deletionEvents.push({ type: 'put', store: 'expenseDeletionEvents', value: createExpenseDeletionEvent(deleted, 'deleted', now) })
+        }
+        if (command.kind === 'restore-expense') {
+          const expense = previous.expenses.find((item) => item.id === command.expenseId)
+          if (!expense?.deletedAt || !expense.permanentDeletionDueAt || !expense.deletionCycleId) {
+            throw new Error('복원할 삭제 거래의 보관 정보를 찾지 못했습니다.')
+          }
+          deletionEvents.push({ type: 'put', store: 'expenseDeletionEvents', value: createExpenseDeletionEvent(expense, 'restored', now) })
+        }
+        try {
+          await commitFinanceSnapshot(
+            repository,
+            snapshot,
+            next,
+            [
+              ...deletionEvents,
+              { type: 'put', store: 'financeOperations', value: completeFinanceOperation(snapshot, next, operation) },
+              ...newNotifications.map((value) => ({
+                type: 'put' as const,
+                store: 'notifications' as const,
+                value,
+              })),
+            ],
+          )
+        } catch (reason) {
+          if (reason instanceof RevisionConflictError) {
+            if (attempt < MAX_FINANCE_ATTEMPTS - 1) continue
+            throw new Error('다른 저장 작업과 충돌하여 금융 저장을 세 번 시도했지만 완료하지 못했습니다.')
+          }
+          const verified = await readFinanceSnapshot(repository)
+          const stored = operationFromSnapshot(verified, operation)
+          if (stored.status !== 'completed') throw reason
+          await publishFinance(verified)
+          if (stored.resultNeedsReview) throw new Error(`작업 ${operationId}의 저장 결과를 확인해 주세요.`)
+          setRetryOperationId('')
+          return true
+        }
+        try {
+          await publishFinance(await readFinanceSnapshot(repository))
+        } catch (reason) {
+          setError(`거래는 저장됐지만 최신 잔액을 확인하지 못했어요. 다시 불러와 확인해 주세요: ${errorMessage(reason)}`)
+        }
+        if (newNotifications.length > 0) {
+          setNotifications((current) =>
+            [...current, ...newNotifications].sort(compareNotificationsNewestFirst),
+          )
+        }
+        setRetryOperationId('')
+        return true
       }
-      return true
+      throw new Error('금융 저장 재시도 한도를 초과했습니다.')
     } catch (reason) {
+      try {
+        const snapshot = await readFinanceSnapshot(repository)
+        await publishFinance(snapshot)
+        const operation = snapshot.financeOperations.find(({ id }) => id === operationId)
+        setOperationAttempts((current) => ({
+          ...current,
+          [operationId]: reason instanceof FinanceOperationConflictError ? 'conflict'
+            : operation?.status === 'pending' ? 'retryable' : 'unknown',
+        }))
+      } catch (refreshReason) {
+        setOperationAttempts((current) => ({ ...current, [operationId]: 'unknown' }))
+        setError(`${errorMessage(reason)} 작업 이력을 불러오지 못했습니다: ${errorMessage(refreshReason)}`)
+        return false
+      }
       setError(errorMessage(reason))
       return false
     } finally {
+      setOperationAttempts((current) => current[operationId] === 'running'
+        ? { ...current, [operationId]: 'unknown' } : current)
       savingRef.current = false
       setSaving(false)
     }
@@ -368,11 +507,11 @@ function App() {
 
   async function reloadAppData(): Promise<void> {
     const [loadedFinance, storedSettings, storedNotifications] = await Promise.all([
-      loadFinanceState(repository),
+      readFinanceSnapshot(repository),
       repository.get('settings', defaultSettings.id),
       repository.list('notifications'),
     ])
-    setFinance(loadedFinance)
+    await publishFinance(loadedFinance)
     setSettings(storedSettings
       ? {
           ...defaultSettings,
@@ -410,30 +549,51 @@ function App() {
   }
 
   async function cancelScheduledDeletion(expenseIds: readonly string[]): Promise<boolean> {
+    if (savingRef.current) {
+      setError('다른 저장 작업이 진행 중입니다. 완료 후 다시 시도해 주세요.')
+      return false
+    }
+    savingRef.current = true
+    setSaving(true)
+    setError('')
+    const operationId = retryOperationId || createUuid()
+    setRetryOperationId(operationId)
+    setOperationAttempts((current) => ({ ...current, [operationId]: 'running' }))
     try {
-      await cancelScheduledExpenseDeletions(repository, expenseIds, nowIsoDateTime())
+      await cancelScheduledExpenseDeletions(repository, expenseIds, nowIsoDateTime(), operationId)
       await reloadAppData()
+      setRetryOperationId('')
       return true
     } catch (reason) {
+      try {
+        const snapshot = await readFinanceSnapshot(repository)
+        await publishFinance(snapshot)
+        const operation = snapshot.financeOperations.find(({ id }) => id === operationId)
+        setOperationAttempts((current) => ({
+          ...current,
+          [operationId]: reason instanceof FinanceOperationConflictError ? 'conflict'
+            : operation?.status === 'pending' ? 'retryable' : 'unknown',
+        }))
+      } catch (refreshReason) {
+        setOperationAttempts((current) => ({ ...current, [operationId]: 'unknown' }))
+        setError(`${errorMessage(reason)} 작업 이력을 불러오지 못했습니다: ${errorMessage(refreshReason)}`)
+        return false
+      }
       setError(errorMessage(reason))
       return false
+    } finally {
+      setOperationAttempts((current) => current[operationId] === 'running'
+        ? { ...current, [operationId]: 'unknown' } : current)
+      savingRef.current = false
+      setSaving(false)
     }
   }
 
   async function restoreDeletedExpense(expenseId: string): Promise<boolean> {
     if (!finance) return false
-    const now = nowIsoDateTime()
-    const expense = finance.expenses.find((item) => item.id === expenseId)
-    if (!expense?.deletedAt || !expense.permanentDeletionDueAt || !expense.deletionCycleId) {
-      setError('복원할 삭제 거래의 보관 정보를 찾지 못했습니다.')
-      return false
-    }
-    const event = createExpenseDeletionEvent(expense, 'restored', now)
     return applyFinanceChange(
       '삭제된 지출을 복원합니다. 과거 정산·저축 결과를 다시 계산합니다.',
-      (state) => restoreExpenseState(state, expenseId, now, createUuid),
-      currentKstDate(),
-      [{ type: 'put', store: 'expenseDeletionEvents', value: event }],
+      { kind: 'restore-expense', expenseId },
     )
   }
 
@@ -530,6 +690,24 @@ function App() {
             </div>
           )}
 
+          {(financeOperations.length > 0 || retryOperationId) && (
+            <details className="panel">
+              <summary>금융 작업 이력 및 재시도</summary>
+              <p>진행 중 또는 결과 확인 필요 작업은 원래 화면에서 같은 내용을 다시 입력해 주세요. 입력 내용은 따로 저장하지 않습니다. 완료된 작업은 재실행되지 않습니다.</p>
+              {retryOperationId && (
+                <p>선택된 재시도 ID: {retryOperationId} <button type="button" disabled={saving} onClick={() => setRetryOperationId('')}>선택 해제</button></p>
+              )}
+              <ul>
+                {[...financeOperations].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((operation) => (
+                  <li key={operation.id}>
+                    {operation.id} · {operation.createdAt} · {operationAttempts[operation.id] === 'conflict' ? '입력 충돌' : operation.status === 'completed' ? operation.resultNeedsReview ? '완료 · 장부 확인 필요' : '완료' : operationAttempts[operation.id] === 'running' ? '처리 중' : operationAttempts[operation.id] === 'retryable' ? '실패 · 재시도 가능 (다른 탭 처리 중일 수 있음)' : '결과 확인 필요'}
+                    {' '}<button type="button" disabled={saving} onClick={() => setRetryOperationId(operation.id)}>이 ID로 확인·재시도</button>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+
           {loading ? (
             <section aria-busy="true" className="panel loading-panel">
               하루저금 데이터를 불러오고 있어요.
@@ -549,15 +727,13 @@ function App() {
               onChangeBudget={(draft, date) =>
                 applyFinanceChange(
                   '과거 정산 결과가 바뀝니다.',
-                  (state) => changeBudgetRule(state, draft, date, today, nowIsoDateTime(), createUuid),
-                  date,
+                  { kind: 'change-budget', draft, date, today },
                 )
               }
               onDeleteDateBudget={(date) =>
                 applyFinanceChange(
                   '과거 정산 결과가 바뀝니다.',
-                  (state) => deleteDateBudgetRule(state, date, nowIsoDateTime(), createUuid),
-                  date,
+                  { kind: 'delete-date-budget', date },
                 )
               }
               onNavigate={setSettingsPage}
@@ -588,7 +764,7 @@ function App() {
                 setStatisticsSection('negative')
                 setPage('statistics')
               }}
-              onChange={(label, change) => applyFinanceChange(label, change)}
+              onChange={(label, command) => applyFinanceChange(label, command)}
               onSaveSettings={saveSettings}
               saving={saving}
               settings={settings}
@@ -608,24 +784,15 @@ function App() {
           expense={expenseEditor.expense}
           onClose={() => setExpenseEditor(null)}
           onDelete={(expense) => {
-            const now = nowIsoDateTime()
-            const next = deleteExpense(finance, expense.id, now, createUuid)
-            const deleted = next.expenses.find((item) => item.id === expense.id)
-            if (!deleted?.deletedAt || !deleted.permanentDeletionDueAt || !deleted.deletionCycleId) {
-              return Promise.resolve(false)
-            }
-            const event = createExpenseDeletionEvent(deleted, 'deleted', now)
             return applyFinanceChange(
               '과거 정산 및 저축 결과가 다시 계산됩니다.',
-              () => next,
-              kstDateKeyFromInstant(expense.occurredAt),
-              [{ type: 'put', store: 'expenseDeletionEvents', value: event }],
+              { kind: 'delete-expense', expenseId: expense.id },
             )
           }}
           onSave={(draft: ExpenseDraftInput) =>
             applyFinanceChange(
               '과거 정산 및 저축 결과가 다시 계산됩니다.',
-              (state) => saveExpense(state, draft, today, nowIsoDateTime(), createUuid),
+              { kind: 'save-expense', draft, today },
             )
           }
           saving={saving}

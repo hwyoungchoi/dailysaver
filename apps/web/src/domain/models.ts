@@ -1,3 +1,5 @@
+import type { PurchaseRefundEvent } from './finance/purchaseRefunds'
+
 export type DateKey = string
 export type IsoDateTime = string
 
@@ -74,6 +76,7 @@ export type BackupDataStore =
   | 'permanentDeletionIds'
   | 'expenseDeletionEvents'
   | 'financialDeletionAudits'
+  | 'financeOperations'
 
 export interface BackupArtifact extends StoredRecord {
   kind: 'automatic' | 'manual' | 'rollback'
@@ -97,8 +100,9 @@ export interface BackupOperationRecord extends StoredRecord {
   kind: 'automatic-backup' | 'manual-backup' | 'restore-overwrite' | 'restore-merge' | 'restore-undo'
   fileName?: string
   occurredAt: IsoDateTime
+  statusChangedAt?: IsoDateTime
   appVersion: string
-  status: 'in-progress' | 'success' | 'failed'
+  status: 'in-progress' | 'success' | 'failed' | 'needs-review'
   sizeBytes?: number
   processedCounts?: Partial<Record<BackupDataStore, number>>
   error?: string
@@ -123,6 +127,7 @@ export interface PermanentDeletionRecord extends StoredRecord {
     | 'permanentDeletionIds'
     | 'expenseDeletionEvents'
     | 'financialDeletionAudits'
+    | 'financeOperations'
   >
   targetId: string
   deletedAt: IsoDateTime
@@ -156,6 +161,88 @@ export interface FinancialDeletionAuditRecord extends StoredRecord {
   reason: string
   settlementIds: string[]
   linkedLedgerEntryIds: string[]
+}
+
+export interface FinanceOperationRecord extends StoredRecord {
+  requestSalt: string
+  requestDigest: string
+  status: 'pending' | 'completed'
+  createdAt: IsoDateTime
+  result?: {
+    balanceWon: number
+    records: { store: 'budgetRules' | 'expenses' | 'savingsLedger' | 'settlements' | 'overdrafts' | 'wishlist'; id: string }[]
+  }
+  resultNeedsReview?: boolean
+}
+
+export type FinanceOperationStateV9 =
+  | 'queued' | 'processing' | 'retryable' | 'completed'
+  | 'failed' | 'cancelled' | 'needs-review'
+
+export type FinanceStorageTrustV9 = 'local-atomic' | 'portable-imported'
+export type FinanceVerificationV9 = 'legacy-unverified' | 'unverified' | 'verified'
+
+export interface FinanceOperationTransitionV9 {
+  from: FinanceOperationStateV9 | null
+  to: FinanceOperationStateV9
+  changedAt: IsoDateTime
+  attempt: number
+  source: 'migration' | 'execution'
+  reasonCode?: string
+}
+
+export interface FinanceEffectV9 {
+  effectId: string
+  operationId: string
+  store: Exclude<BackupDataStore, 'financeOperations'>
+  recordId: string
+  change: 'create' | 'update' | 'delete' | 'cancel' | 'restore'
+  beforeExists: boolean
+  afterExists: boolean
+  beforeRevision?: number
+  afterRevision?: number
+  atomic: boolean
+  evidence: 'unverified' | 'verified'
+}
+
+export type FinanceOperationStateV8 =
+  | 'queued' | 'processing' | 'completed' | 'retryable' | 'input-conflict'
+  | 'needs-review' | 'cancelled' | 'unrecoverable'
+
+export interface FinanceOperationLegacyV8 {
+  operationKind?: string
+  operationState?: FinanceOperationStateV8
+  stateHistory?: { from: FinanceOperationStateV8 | null; to: FinanceOperationStateV8; changedAt: IsoDateTime; errorCode?: string }[]
+  retryCount?: number
+  lastErrorCode?: string
+  startedRevision?: number
+  result?: {
+    balanceWon: number
+    beforeBalanceWon?: number
+    beforeRevision?: number
+    afterRevision?: number
+    effectVerification?: 'atomic' | 'unknown'
+    records: { store: Exclude<BackupDataStore, 'financeOperations'>; id: string; change?: 'created' | 'updated' | 'deleted' }[]
+  }
+}
+
+export interface FinanceOperationRecordV9 extends FinanceOperationRecord {
+  kind: string
+  hashVersion: 1
+  state: FinanceOperationStateV9
+  changedAt: IsoDateTime
+  attempt: number
+  lastErrorCode?: string
+  beforeRevision?: number
+  afterRevision?: number
+  effects: FinanceEffectV9[]
+  effectsComplete: boolean
+  history: FinanceOperationTransitionV9[]
+  evidenceVersion: 1
+  verification: FinanceVerificationV9
+  origin: 'unknown-origin' | 'identified'
+  sourceDeviceId?: string
+  legacySchema8?: FinanceOperationLegacyV8
 }
 
 export interface BackupDeviceKey extends StoredRecord {
@@ -200,6 +287,7 @@ export type SavingsTransactionKind =
   | 'wishlist-purchase'
   | 'manual-deposit'
   | 'manual-withdrawal'
+  | 'purchase-refund'
   | 'cancellation'
   | 'correction'
 
@@ -216,6 +304,13 @@ export interface SavingsLedgerEntry extends StoredRecord {
   correctsEntryId?: string
   description?: string
   externalPaymentWon?: number
+  refundEvent?: PurchaseRefundEvent
+  wishlistPurchase?: {
+    itemId: string
+    sequence: number
+    previousItemId?: string
+    nextItemId?: string
+  }
 }
 
 export interface WishlistItem extends StoredRecord {
@@ -266,6 +361,7 @@ export interface RepositoryRecordMap {
   permanentDeletionIds: PermanentDeletionRecord
   expenseDeletionEvents: ExpenseDeletionEvent
   financialDeletionAudits: FinancialDeletionAuditRecord
+  financeOperations: FinanceOperationRecord
   deviceKeys: BackupDeviceKey
 }
 
